@@ -19,7 +19,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 import { forceRefresh } from './auth/token-extractor.js';
 import { REQUEST_BODY_LIMIT, BUILTIN_MODEL_MAPPINGS, STREAM_HEADER_GRACE_MS, STREAM_PING_INTERVAL_MS } from './constants.js';
-import { ClientDisconnectedError } from './errors.js';
+import { ClientDisconnectedError, PinnedAccountError, PinnedAccountRateLimitedError, isAuthError } from './errors.js';
+import { resolvePinnedAccount } from './cloudcode/rate-limit-state.js';
 import { firstEvent, writeEvents } from './utils/stream-response.js';
 import { AccountManager } from './account-manager/index.js';
 import { refreshAccountQuota, ModelCatalogRefresher } from './account-manager/model-catalog.js';
@@ -208,10 +209,69 @@ app.use((req, res, next) => {
 // Mount WebUI (optional web interface for account management)
 mountWebUI(app, __dirname, accountManager);
 
+const DEFAULT_PINNED_RETRY_AFTER_SECONDS = 60;
+let warnedUnauthenticatedPin = false;
+
+/**
+ * Format retry-after in whole seconds (ceil, minimum 1), defaulting to 60 if unknown.
+ * @param {number|null|undefined} retryAfterMs
+ * @returns {string}
+ */
+function formatRetryAfterSeconds(retryAfterMs) {
+    if (typeof retryAfterMs !== 'number' || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) {
+        return String(DEFAULT_PINNED_RETRY_AFTER_SECONDS);
+    }
+    return String(Math.max(1, Math.ceil(retryAfterMs / 1000)));
+}
+
+/**
+ * Resolve X-Antigravity-Account on an incoming request.
+ * Only honoured when an API key is configured; otherwise ignored (calls onIgnored).
+ *
+ * @param {string|string[]|undefined} headerValue
+ * @param {Object} manager
+ * @param {{ apiKeyConfigured?: boolean, onIgnored?: () => void }} [options]
+ * @returns {Object|null}
+ */
+export function resolvePinnedAccountHeader(
+    headerValue,
+    manager = accountManager,
+    { apiKeyConfigured = Boolean(config.apiKey), onIgnored = null } = {}
+) {
+    const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return null;
+
+    if (!apiKeyConfigured) {
+        onIgnored?.();
+        return null;
+    }
+
+    return resolvePinnedAccount(trimmed, manager);
+}
+
 /**
  * Parse error message to extract error type, status code, and user-friendly message
  */
 export function parseError(error) {
+    if (error instanceof PinnedAccountRateLimitedError) {
+        return {
+            errorType: 'rate_limit_error',
+            statusCode: 429,
+            errorMessage: error.message,
+            headers: { 'retry-after': formatRetryAfterSeconds(error.retryAfterMs) }
+        };
+    }
+
+    if (error instanceof PinnedAccountError) {
+        return {
+            errorType: error.errorType,
+            statusCode: error.statusCode,
+            errorMessage: error.message,
+            headers: {}
+        };
+    }
+
     let errorType = 'api_error';
     let statusCode = 500;
     let errorMessage = error.message;
@@ -260,6 +320,26 @@ export function parseError(error) {
     }
 
     return { errorType, statusCode, errorMessage };
+}
+
+/**
+ * Turn a thrown error into the HTTP status, headers and Anthropic error body.
+ * @param {Error} error
+ * @returns {{ status: number, headers: Record<string, string>, body: { type: 'error', error: { type: string, message: string } } }}
+ */
+export function toErrorResponse(error) {
+    const { errorType, statusCode, errorMessage, headers = {} } = parseError(error);
+    return {
+        status: statusCode,
+        headers,
+        body: {
+            type: 'error',
+            error: {
+                type: errorType,
+                message: errorMessage
+            }
+        }
+    };
 }
 
 // Request logging middleware
@@ -780,6 +860,23 @@ app.post('/v1/messages', async (req, res) => {
         // Ensure account manager is initialized
         await ensureInitialized();
 
+        const pinnedAccount = resolvePinnedAccountHeader(
+            req.headers['x-antigravity-account'],
+            accountManager,
+            {
+                apiKeyConfigured: Boolean(config.apiKey),
+                onIgnored: () => {
+                    if (!warnedUnauthenticatedPin) {
+                        warnedUnauthenticatedPin = true;
+                        logger.warn('[API] Ignoring X-Antigravity-Account header because no API_KEY is configured');
+                    }
+                }
+            }
+        );
+        if (pinnedAccount) {
+            logger.info(`[API] Pinned to ${pinnedAccount.email} by X-Antigravity-Account`);
+        }
+
         const {
             model,
             messages,
@@ -805,12 +902,24 @@ app.post('/v1/messages', async (req, res) => {
             requestedModel = targetModel;
         }
 
-        const { account: validationAccount } = accountManager.selectAccount();
+        const validationAccount = pinnedAccount || accountManager.selectAccount().account;
         let validationToken = null;
         let validationProjectId = null;
         let availableModels = null;
         if (validationAccount) {
-            validationToken = await accountManager.getTokenForAccount(validationAccount);
+            try {
+                validationToken = await accountManager.getTokenForAccount(validationAccount);
+            } catch (err) {
+                if (pinnedAccount && isAuthError(err)) {
+                    throw new PinnedAccountError(
+                        `Pinned account is invalid and requires re-authentication: ${pinnedAccount.email}`,
+                        401,
+                        'authentication_error',
+                        pinnedAccount.email
+                    );
+                }
+                throw err;
+            }
             validationProjectId = validationAccount.subscription?.projectId || null;
             availableModels = await getAvailableModelIds(validationToken, validationProjectId);
         }
@@ -850,7 +959,8 @@ app.post('/v1/messages', async (req, res) => {
 
         // Optimistic Retry: If ALL accounts are rate-limited for this model, reset them to force a fresh check.
         // If we have some available accounts, we try them first.
-        if (accountManager.isAllRateLimited(modelId)) {
+        // Never wipe tracked rate-limit state on a pinned request.
+        if (!pinnedAccount && accountManager.isAllRateLimited(modelId)) {
             logger.warn(`[Server] All accounts rate-limited for ${modelId}. Resetting state for optimistic retry.`);
             accountManager.resetAllRateLimits();
         }
@@ -915,7 +1025,10 @@ app.post('/v1/messages', async (req, res) => {
             let slowStart = false;
 
             try {
-                const generator = sendMessageStream(request, accountManager, FALLBACK_ENABLED, { signal: clientGone.signal });
+                const streamOptions = pinnedAccount
+                    ? { signal: clientGone.signal, account: pinnedAccount }
+                    : { signal: clientGone.signal };
+                const generator = sendMessageStream(request, accountManager, FALLBACK_ENABLED, streamOptions);
                 const firstResult = await firstEvent(res, generator, {
                     graceMs: STREAM_HEADER_GRACE_MS,
                     pingMs: STREAM_PING_INTERVAL_MS,
@@ -938,33 +1051,28 @@ app.post('/v1/messages', async (req, res) => {
                 // If we haven't sent headers yet, we can send a proper error status
                 if (!res.headersSent) {
                     logger.error('[API] Initial stream error:', error);
-                    const { errorType, statusCode, errorMessage } = parseError(error);
-                    
-                    return res.status(statusCode).json({
-                        type: 'error',
-                        error: {
-                            type: errorType,
-                            message: errorMessage
-                        }
-                    });
+                    const { status, headers, body } = toErrorResponse(error);
+                    for (const [k, v] of Object.entries(headers)) {
+                        res.setHeader(k, v);
+                    }
+                    return res.status(status).json(body);
                 }
-                
+
                 // Headers already sent: mid-stream error, or an error after a
                 // slow start. Report it as an SSE error event.
                 logger.error('[API] Mid-stream error:', error);
-                const { errorType, errorMessage } = parseError(error);
+                const { body } = toErrorResponse(error);
 
-                res.write(`event: error\ndata: ${JSON.stringify({
-                    type: 'error',
-                    error: { type: errorType, message: errorMessage }
-                })}\n\n`);
+                res.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
                 res.end();
             } finally {
                 res.off('close', onClose);
             }
 
         } else {
-            const response = await sendMessage(request, accountManager, FALLBACK_ENABLED);
+            const response = pinnedAccount
+                ? await sendMessage(request, accountManager, FALLBACK_ENABLED, { account: pinnedAccount })
+                : await sendMessage(request, accountManager, FALLBACK_ENABLED);
             assertGeminiStructuredResponse(request, response);
             usageStats.track(response?.model || modelId);
             res.json(response);
@@ -973,10 +1081,11 @@ app.post('/v1/messages', async (req, res) => {
     } catch (error) {
         logger.error('[API] Error:', error);
 
-        let { errorType, statusCode, errorMessage } = parseError(error);
+        let { status: statusCode, headers, body } = toErrorResponse(error);
+        let { type: errorType, message: errorMessage } = body.error;
 
-        // For auth errors, try to refresh token
-        if (errorType === 'authentication_error') {
+        // For non-pinned auth errors, try to refresh token
+        if (errorType === 'authentication_error' && !(error instanceof PinnedAccountError)) {
             logger.warn('[API] Token might be expired, attempting refresh...');
             try {
                 accountManager.clearProjectCache();
@@ -987,6 +1096,7 @@ app.post('/v1/messages', async (req, res) => {
                 logger.warn(`[API] Token refresh failed: ${refreshError.message}`);
                 errorMessage = 'Could not refresh token. Make sure Antigravity is running.';
             }
+            body = { type: 'error', error: { type: errorType, message: errorMessage } };
         }
 
         logger.warn(`[API] Returning error response: ${statusCode} ${errorType} - ${errorMessage}`);
@@ -994,19 +1104,13 @@ app.post('/v1/messages', async (req, res) => {
         // Check if headers have already been sent (for streaming that failed mid-way)
         if (res.headersSent) {
             logger.warn('[API] Headers already sent, writing error as SSE event');
-            res.write(`event: error\ndata: ${JSON.stringify({
-                type: 'error',
-                error: { type: errorType, message: errorMessage }
-            })}\n\n`);
+            res.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
             res.end();
         } else {
-            res.status(statusCode).json({
-                type: 'error',
-                error: {
-                    type: errorType,
-                    message: errorMessage
-                }
-            });
+            for (const [k, v] of Object.entries(headers)) {
+                res.setHeader(k, v);
+            }
+            res.status(statusCode).json(body);
         }
     }
 });

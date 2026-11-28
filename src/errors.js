@@ -195,6 +195,44 @@ export class ClientDisconnectedError extends AntigravityError {
 }
 
 /**
+ * Rate limit or quota exhaustion on a request pinned to one account via X-Antigravity-Account.
+ * Returned to the caller as HTTP 429 with a Retry-After header rather than switching accounts
+ * or mapping to 400.
+ */
+export class PinnedAccountRateLimitedError extends AntigravityError {
+    /**
+     * @param {string} message - Error message
+     * @param {number|null} [retryAfterMs] - Known time in ms until the limit resets, or null if unknown
+     * @param {string|null} [accountEmail] - Email of the pinned account
+     */
+    constructor(message, retryAfterMs = null, accountEmail = null) {
+        super(message, 'PINNED_ACCOUNT_RATE_LIMITED', false, { retryAfterMs, accountEmail });
+        this.name = 'PinnedAccountRateLimitedError';
+        this.retryAfterMs = retryAfterMs;
+        this.accountEmail = accountEmail;
+    }
+}
+
+/**
+ * The account named by X-Antigravity-Account cannot be used (unknown, disabled, or invalid).
+ */
+export class PinnedAccountError extends AntigravityError {
+    /**
+     * @param {string} message - Error message
+     * @param {number} statusCode - HTTP status code (400, 401, or 403)
+     * @param {string} errorType - Anthropic error type
+     * @param {string|null} [accountEmail] - Email from the header
+     */
+    constructor(message, statusCode, errorType, accountEmail = null) {
+        super(message, errorType.toUpperCase(), false, { statusCode, errorType, accountEmail });
+        this.name = 'PinnedAccountError';
+        this.statusCode = statusCode;
+        this.errorType = errorType;
+        this.accountEmail = accountEmail;
+    }
+}
+
+/**
  * Check if an error is an account forbidden error (403 VALIDATION_REQUIRED / PERMISSION_DENIED)
  * These errors indicate the account itself is blocked and need account rotation, not endpoint rotation.
  * @param {Error} error - Error to check
@@ -275,6 +313,8 @@ export default {
     EmptyResponseError,
     CapacityExhaustedError,
     ClientDisconnectedError,
+    PinnedAccountRateLimitedError,
+    PinnedAccountError,
     isRateLimitError,
     isAuthError,
     isAccountForbiddenError,

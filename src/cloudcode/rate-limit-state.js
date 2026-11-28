@@ -11,6 +11,7 @@ import {
 import { generateJitter } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import { parseRateLimitReason } from './rate-limit-parser.js';
+import { PinnedAccountError } from '../errors.js';
 
 /**
  * Rate limit deduplication - prevents thundering herd on concurrent rate limits.
@@ -189,6 +190,100 @@ export function calculateSmartBackoff(errorText, serverResetMs, consecutiveFailu
         default:
             return BACKOFF_BY_ERROR_TYPE.UNKNOWN;
     }
+}
+
+/**
+ * Resolve and validate an account pinned via X-Antigravity-Account.
+ * Accepts either an email string (matched case-insensitively and trimmed against
+ * accountManager.getAllAccounts()) or an account object.
+ *
+ * @param {Object|string|null|undefined} accountOrEmail
+ * @param {Object} accountManager
+ * @returns {Object|null} Validated account object, or null if not pinned
+ * @throws {PinnedAccountError} 400 if unknown, 403 if disabled, 401 if invalid
+ */
+export function resolvePinnedAccount(accountOrEmail, accountManager) {
+    if (!accountOrEmail) return null;
+
+    let account;
+    if (typeof accountOrEmail === 'string') {
+        const trimmed = accountOrEmail.trim();
+        if (!trimmed) return null;
+        const target = trimmed.toLowerCase();
+        const accounts = accountManager?.getAllAccounts?.() || [];
+        account = accounts.find(a => typeof a?.email === 'string' && a.email.trim().toLowerCase() === target);
+        if (!account) {
+            throw new PinnedAccountError(
+                `Pinned account not found: ${trimmed}`,
+                400,
+                'invalid_request_error',
+                trimmed
+            );
+        }
+    } else {
+        account = accountOrEmail;
+    }
+
+    if (account.enabled === false) {
+        throw new PinnedAccountError(
+            `Pinned account is disabled: ${account.email}`,
+            403,
+            'permission_error',
+            account.email
+        );
+    }
+
+    if (account.isInvalid) {
+        const reason = account.invalidReason ? ` (${account.invalidReason})` : '';
+        throw new PinnedAccountError(
+            `Pinned account is invalid and requires re-authentication: ${account.email}${reason}`,
+            401,
+            'authentication_error',
+            account.email
+        );
+    }
+
+    return account;
+}
+
+/**
+ * Check whether a pinned account is currently rate-limited or cooling down in the
+ * proxy's own tracked state for the given model.
+ *
+ * @param {Object} accountManager
+ * @param {Object} account
+ * @param {string} model
+ * @returns {{ limited: boolean, waitMs: number|null }}
+ */
+export function getPinnedRateLimit(accountManager, account, model) {
+    if (typeof accountManager?.getRateLimitInfo === 'function') {
+        const info = accountManager.getRateLimitInfo(account.email, model);
+        if (info?.isRateLimited) {
+            const waitMs = info.waitMs > 0
+                ? info.waitMs
+                : (info.actualResetMs > 0 ? info.actualResetMs : null);
+            return { limited: true, waitMs };
+        }
+    } else {
+        const limit = account?.modelRateLimits?.[model];
+        if (limit?.isRateLimited) {
+            if (limit.resetTime) {
+                const waitMs = limit.resetTime - Date.now();
+                if (waitMs > 0) return { limited: true, waitMs };
+            } else {
+                return { limited: true, waitMs: null };
+            }
+        }
+    }
+
+    const cooldownMs = typeof accountManager?.getCooldownRemaining === 'function'
+        ? accountManager.getCooldownRemaining(account.email)
+        : (account?.coolingDownUntil ? Math.max(0, account.coolingDownUntil - Date.now()) : 0);
+    if (cooldownMs > 0) {
+        return { limited: true, waitMs: cooldownMs };
+    }
+
+    return { limited: false, waitMs: 0 };
 }
 
 // Periodically clean up stale rate limit state (every 60 seconds)
