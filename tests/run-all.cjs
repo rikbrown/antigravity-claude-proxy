@@ -52,7 +52,8 @@ const tests = [
     { name: 'Version Detection', file: 'test-version-detection.js' },
     { name: 'Usage Stats & Model Tracking', file: 'test-usage-stats.js' },
     { name: 'CLI Launch (#409)', file: 'test-cli-launch.cjs' },
-    { name: 'Network Errors & DNS Order (#384)', file: 'test-network-errors.cjs' }
+    { name: 'Network Errors & DNS Order (#384)', file: 'test-network-errors.cjs' },
+    { name: 'Account Pinning (#425)', file: 'test-account-pin.cjs' }
 ];
 
 async function runTest(test) {
