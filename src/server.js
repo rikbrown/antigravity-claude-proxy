@@ -20,7 +20,7 @@ const __dirname = path.dirname(__filename);
 import { forceRefresh } from './auth/token-extractor.js';
 import { REQUEST_BODY_LIMIT, BUILTIN_MODEL_MAPPINGS, STREAM_HEADER_GRACE_MS, STREAM_PING_INTERVAL_MS } from './constants.js';
 import { ClientDisconnectedError, PinnedAccountError, PinnedAccountRateLimitedError, isAuthError } from './errors.js';
-import { resolvePinnedAccount } from './cloudcode/rate-limit-state.js';
+import { resolvePinnedAccount, pinnedAuthError } from './cloudcode/rate-limit-state.js';
 import { firstEvent, writeEvents } from './utils/stream-response.js';
 import { AccountManager } from './account-manager/index.js';
 import { refreshAccountQuota, ModelCatalogRefresher } from './account-manager/model-catalog.js';
@@ -856,11 +856,12 @@ app.post('/v1/messages/count_tokens', (req, res) => {
  * POST /v1/messages
  */
 app.post('/v1/messages', async (req, res) => {
+    let pinnedAccount = null;
     try {
         // Ensure account manager is initialized
         await ensureInitialized();
 
-        const pinnedAccount = resolvePinnedAccountHeader(
+        pinnedAccount = resolvePinnedAccountHeader(
             req.headers['x-antigravity-account'],
             accountManager,
             {
@@ -911,12 +912,7 @@ app.post('/v1/messages', async (req, res) => {
                 validationToken = await accountManager.getTokenForAccount(validationAccount);
             } catch (err) {
                 if (pinnedAccount && isAuthError(err)) {
-                    throw new PinnedAccountError(
-                        `Pinned account is invalid and requires re-authentication: ${pinnedAccount.email}`,
-                        401,
-                        'authentication_error',
-                        pinnedAccount.email
-                    );
+                    throw pinnedAuthError(pinnedAccount.email, pinnedAccount.invalidReason);
                 }
                 throw err;
             }
@@ -1085,7 +1081,7 @@ app.post('/v1/messages', async (req, res) => {
         let { type: errorType, message: errorMessage } = body.error;
 
         // For non-pinned auth errors, try to refresh token
-        if (errorType === 'authentication_error' && !(error instanceof PinnedAccountError)) {
+        if (errorType === 'authentication_error' && !pinnedAccount && !(error instanceof PinnedAccountError)) {
             logger.warn('[API] Token might be expired, attempting refresh...');
             try {
                 accountManager.clearProjectCache();

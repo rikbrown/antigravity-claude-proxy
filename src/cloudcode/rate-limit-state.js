@@ -11,7 +11,11 @@ import {
 import { generateJitter } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import { parseRateLimitReason } from './rate-limit-parser.js';
-import { PinnedAccountError } from '../errors.js';
+import {
+    CapacityExhaustedError,
+    PinnedAccountError,
+    PinnedAccountRateLimitedError
+} from '../errors.js';
 
 /**
  * Rate limit deduplication - prevents thundering herd on concurrent rate limits.
@@ -193,6 +197,65 @@ export function calculateSmartBackoff(errorText, serverResetMs, consecutiveFailu
 }
 
 /**
+ * Whether an error on a pinned request is terminal and must bubble straight
+ * out of endpoint and attempt loops without switching endpoints or accounts.
+ *
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+export function isPinnedTerminal(error) {
+    return error instanceof PinnedAccountRateLimitedError ||
+        error instanceof PinnedAccountError ||
+        error instanceof CapacityExhaustedError;
+}
+
+/**
+ * Build a 401 authentication_error for a pinned account.
+ *
+ * @param {string} email
+ * @param {string|null} [reason]
+ * @returns {PinnedAccountError}
+ */
+export function pinnedAuthError(email, reason = null) {
+    const suffix = reason ? ` (${reason})` : '';
+    return new PinnedAccountError(
+        `Pinned account is invalid and requires re-authentication: ${email}${suffix}`,
+        401,
+        'authentication_error',
+        email
+    );
+}
+
+/**
+ * Record a rate limit on a pinned account and return the 429 error to throw.
+ * Uses server resetMs when positive; otherwise the backoff passed to
+ * markRateLimited so Retry-After matches the tracked state.
+ *
+ * @param {Object} accountManager
+ * @param {Object} account
+ * @param {string} model
+ * @param {string} errorText
+ * @param {number|null} [resetMs=null]
+ * @param {{ backoffMs?: number, message?: string }} [options]
+ * @returns {PinnedAccountRateLimitedError}
+ */
+export function pinnedRateLimited(accountManager, account, model, errorText, resetMs = null, options = {}) {
+    const backoffMs = options.backoffMs ?? calculateSmartBackoff(
+        errorText,
+        resetMs,
+        accountManager.getConsecutiveFailures(account.email)
+    );
+    accountManager.markRateLimited(account.email, backoffMs, model);
+    accountManager.notifyRateLimit(account, model);
+    const retryAfterMs = (typeof resetMs === 'number' && resetMs > 0) ? resetMs : backoffMs;
+    return new PinnedAccountRateLimitedError(
+        options.message || `Account ${account.email} is rate-limited for ${model}`,
+        retryAfterMs,
+        account.email
+    );
+}
+
+/**
  * Resolve and validate an account pinned via X-Antigravity-Account.
  * Accepts either an email string (matched case-insensitively and trimmed against
  * accountManager.getAllAccounts()) or an account object.
@@ -210,7 +273,7 @@ export function resolvePinnedAccount(accountOrEmail, accountManager) {
         const trimmed = accountOrEmail.trim();
         if (!trimmed) return null;
         const target = trimmed.toLowerCase();
-        const accounts = accountManager?.getAllAccounts?.() || [];
+        const accounts = accountManager.getAllAccounts();
         account = accounts.find(a => typeof a?.email === 'string' && a.email.trim().toLowerCase() === target);
         if (!account) {
             throw new PinnedAccountError(
@@ -234,13 +297,7 @@ export function resolvePinnedAccount(accountOrEmail, accountManager) {
     }
 
     if (account.isInvalid) {
-        const reason = account.invalidReason ? ` (${account.invalidReason})` : '';
-        throw new PinnedAccountError(
-            `Pinned account is invalid and requires re-authentication: ${account.email}${reason}`,
-            401,
-            'authentication_error',
-            account.email
-        );
+        throw pinnedAuthError(account.email, account.invalidReason);
     }
 
     return account;
@@ -256,29 +313,15 @@ export function resolvePinnedAccount(accountOrEmail, accountManager) {
  * @returns {{ limited: boolean, waitMs: number|null }}
  */
 export function getPinnedRateLimit(accountManager, account, model) {
-    if (typeof accountManager?.getRateLimitInfo === 'function') {
-        const info = accountManager.getRateLimitInfo(account.email, model);
-        if (info?.isRateLimited) {
-            const waitMs = info.waitMs > 0
-                ? info.waitMs
-                : (info.actualResetMs > 0 ? info.actualResetMs : null);
-            return { limited: true, waitMs };
-        }
-    } else {
-        const limit = account?.modelRateLimits?.[model];
-        if (limit?.isRateLimited) {
-            if (limit.resetTime) {
-                const waitMs = limit.resetTime - Date.now();
-                if (waitMs > 0) return { limited: true, waitMs };
-            } else {
-                return { limited: true, waitMs: null };
-            }
-        }
+    const info = accountManager.getRateLimitInfo(account.email, model);
+    if (info.isRateLimited) {
+        const waitMs = info.waitMs > 0
+            ? info.waitMs
+            : (info.actualResetMs > 0 ? info.actualResetMs : null);
+        return { limited: true, waitMs };
     }
 
-    const cooldownMs = typeof accountManager?.getCooldownRemaining === 'function'
-        ? accountManager.getCooldownRemaining(account.email)
-        : (account?.coolingDownUntil ? Math.max(0, account.coolingDownUntil - Date.now()) : 0);
+    const cooldownMs = accountManager.getCooldownRemaining(account.email);
     if (cooldownMs > 0) {
         return { limited: true, waitMs: cooldownMs };
     }

@@ -24,8 +24,6 @@ import {
     isEmptyResponseError,
     isAccountForbiddenError,
     AccountForbiddenError,
-    CapacityExhaustedError,
-    PinnedAccountError,
     PinnedAccountRateLimitedError
 } from '../errors.js';
 import { formatDuration, sleep, isNetworkError, describeNetworkError, throttledFetch } from '../utils/helpers.js';
@@ -44,7 +42,10 @@ import {
     isAccountBanned,
     calculateSmartBackoff,
     resolvePinnedAccount,
-    getPinnedRateLimit
+    getPinnedRateLimit,
+    isPinnedTerminal,
+    pinnedRateLimited,
+    pinnedAuthError
 } from './rate-limit-state.js';
 import crypto from 'crypto';
 
@@ -83,7 +84,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
         signal?.throwIfAborted();
         lastNetworkError = null;
         // Clear any expired rate limits before picking
-        accountManager.clearExpiredLimits?.();
+        accountManager.clearExpiredLimits();
 
         let account;
         if (pinned) {
@@ -178,7 +179,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
 
         try {
             // Get token and project for this account
-            const token = await accountManager.getTokenForAccount(account);
+            let token = await accountManager.getTokenForAccount(account);
             const project = await accountManager.getProjectForAccount(account, token);
             const payload = buildCloudCodeRequest(anthropicRequest, project, account.email);
 
@@ -186,6 +187,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
 
             // Try each endpoint with index-based loop for capacity retry support
             let lastError = null;
+            let auth401Count = 0;
             let capacityRetryCount = 0;
             let endpointIndex = 0;
 
@@ -210,12 +212,16 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                             if (isPermanentAuthFailure(errorText)) {
                                 logger.error(`[CloudCode] Permanent auth failure for ${account.email}: ${errorText.substring(0, 100)}`);
                                 accountManager.markInvalid(account.email, 'Token revoked - re-authentication required');
+                                if (pinned) {
+                                    throw pinnedAuthError(account.email, account.invalidReason);
+                                }
                                 throw new Error(`AUTH_INVALID_PERMANENT: ${errorText}`);
                             }
 
                             // Transient auth error - clear caches and retry
                             accountManager.clearTokenCache(account.email);
                             accountManager.clearProjectCache(account.email);
+                            auth401Count++;
                             endpointIndex++;
                             continue;
                         }
@@ -240,22 +246,17 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 }
                                 if (pinned) {
                                     logger.warn(`[CloudCode] Max capacity retries (${MAX_CAPACITY_RETRIES}) exceeded for pinned account ${account.email}`);
-                                    accountManager.markRateLimited(account.email, BACKOFF_BY_ERROR_TYPE.MODEL_CAPACITY_EXHAUSTED, model);
-                                    throw new CapacityExhaustedError(`Model capacity exhausted for ${model}`);
+                                    throw pinnedRateLimited(accountManager, account, model, errorText, null, {
+                                        backoffMs: BACKOFF_BY_ERROR_TYPE.MODEL_CAPACITY_EXHAUSTED,
+                                        message: `Model capacity exhausted for ${model}`
+                                    });
                                 }
                                 // Max capacity retries exceeded - treat as quota exhaustion
                                 logger.warn(`[CloudCode] Max capacity retries (${MAX_CAPACITY_RETRIES}) exceeded, switching account`);
                             }
 
                             if (pinned) {
-                                const smartBackoffMs = calculateSmartBackoff(errorText, resetMs, consecutiveFailures);
-                                accountManager.markRateLimited(account.email, smartBackoffMs, model);
-                                accountManager.notifyRateLimit?.(account, model);
-                                throw new PinnedAccountRateLimitedError(
-                                    `Account ${account.email} is rate-limited for ${model}`,
-                                    resetMs,
-                                    account.email
-                                );
+                                throw pinnedRateLimited(accountManager, account, model, errorText, resetMs);
                             }
 
                             // Get rate limit backoff with exponential backoff and state reset
@@ -324,6 +325,13 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 await sleep(waitMs, signal);
                                 // Don't increment endpointIndex - retry same endpoint
                                 continue;
+                            }
+                            if (pinned) {
+                                logger.warn(`[CloudCode] Max capacity retries (${MAX_CAPACITY_RETRIES}) exceeded on ${response.status} for pinned account ${account.email}`);
+                                throw pinnedRateLimited(accountManager, account, model, errorText, null, {
+                                    backoffMs: BACKOFF_BY_ERROR_TYPE.MODEL_CAPACITY_EXHAUSTED,
+                                    message: `Model capacity exhausted for ${model}`
+                                });
                             }
                             // Max capacity retries exceeded - switch account
                             logger.warn(`[CloudCode] Max capacity retries (${MAX_CAPACITY_RETRIES}) exceeded on ${response.status}, switching account`);
@@ -421,18 +429,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                 if (currentResponse.status === 429) {
                                     const resetMs = parseResetTime(currentResponse, retryErrorText);
                                     if (pinned) {
-                                        const smartBackoffMs = calculateSmartBackoff(
-                                            retryErrorText,
-                                            resetMs,
-                                            accountManager.getConsecutiveFailures?.(account.email) || 0
-                                        );
-                                        accountManager.markRateLimited(account.email, smartBackoffMs, model);
-                                        accountManager.notifyRateLimit?.(account, model);
-                                        throw new PinnedAccountRateLimitedError(
-                                            `Account ${account.email} is rate-limited for ${model}`,
-                                            resetMs,
-                                            account.email
-                                        );
+                                        throw pinnedRateLimited(accountManager, account, model, retryErrorText, resetMs);
                                     }
                                     accountManager.markRateLimited(account.email, resetMs, model);
                                     throw new Error(`429 RESOURCE_EXHAUSTED during retry: ${retryErrorText}`);
@@ -443,10 +440,45 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                                     if (isPermanentAuthFailure(retryErrorText)) {
                                         logger.error(`[CloudCode] Permanent auth failure during retry for ${account.email}`);
                                         accountManager.markInvalid(account.email, 'Token revoked - re-authentication required');
+                                        if (pinned) {
+                                            throw pinnedAuthError(account.email, account.invalidReason);
+                                        }
                                         throw new Error(`AUTH_INVALID_PERMANENT: ${retryErrorText}`);
                                     }
                                     accountManager.clearTokenCache(account.email);
                                     accountManager.clearProjectCache(account.email);
+                                    if (pinned) {
+                                        try {
+                                            token = await accountManager.getTokenForAccount(account);
+                                        } catch (refreshError) {
+                                            if (isAuthError(refreshError)) {
+                                                throw pinnedAuthError(account.email, account.invalidReason);
+                                            }
+                                            throw refreshError;
+                                        }
+                                        currentResponse = await throttledFetch(url, {
+                                            method: 'POST',
+                                            headers: buildHeaders(token, model, 'text/event-stream', payload.request.sessionId),
+                                            body: JSON.stringify(payload),
+                                            signal
+                                        });
+                                        if (currentResponse.ok) {
+                                            continue;
+                                        }
+                                        const secondErrorText = await currentResponse.text();
+                                        if (currentResponse.status === 401) {
+                                            if (isPermanentAuthFailure(secondErrorText)) {
+                                                logger.error(`[CloudCode] Permanent auth failure during retry for ${account.email}`);
+                                                accountManager.markInvalid(account.email, 'Token revoked - re-authentication required');
+                                            }
+                                            throw pinnedAuthError(account.email, account.invalidReason);
+                                        }
+                                        if (currentResponse.status === 429) {
+                                            const resetMs = parseResetTime(currentResponse, secondErrorText);
+                                            throw pinnedRateLimited(accountManager, account, model, secondErrorText, resetMs);
+                                        }
+                                        throw new Error(`Empty response retry failed: ${currentResponse.status} - ${secondErrorText}`);
+                                    }
                                     throw new Error(`401 AUTH_INVALID during retry: ${retryErrorText}`);
                                 }
 
@@ -474,9 +506,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                     if (signal?.aborted) throw signal.reason;
                     // Part of the reply already went out: report the error, don't retry
                     if (emitted) throw endpointError;
-                    if (endpointError instanceof PinnedAccountRateLimitedError ||
-                        endpointError instanceof PinnedAccountError ||
-                        endpointError instanceof CapacityExhaustedError) {
+                    if (isPinnedTerminal(endpointError)) {
                         throw endpointError;
                     }
                     if (isRateLimitError(endpointError)) {
@@ -508,30 +538,20 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                 }
                 throw lastError;
             }
+            if (pinned && auth401Count === ANTIGRAVITY_ENDPOINT_FALLBACKS.length) {
+                throw pinnedAuthError(account.email);
+            }
 
         } catch (error) {
             if (signal?.aborted) throw signal.reason;
             if (emitted) throw error;
-            if (error instanceof PinnedAccountRateLimitedError ||
-                error instanceof PinnedAccountError ||
-                error instanceof CapacityExhaustedError) {
+            if (isPinnedTerminal(error)) {
                 throw error;
             }
             if (isRateLimitError(error)) {
                 if (pinned) {
                     const resetMs = parseResetTime(error);
-                    const smartBackoffMs = calculateSmartBackoff(
-                        error.message || '',
-                        resetMs,
-                        accountManager.getConsecutiveFailures?.(account.email) || 0
-                    );
-                    accountManager.markRateLimited(account.email, smartBackoffMs, model);
-                    accountManager.notifyRateLimit?.(account, model);
-                    throw new PinnedAccountRateLimitedError(
-                        `Account ${account.email} is rate-limited for ${model}`,
-                        resetMs,
-                        account.email
-                    );
+                    throw pinnedRateLimited(accountManager, account, model, error.message || '', resetMs);
                 }
                 // Rate limited - already marked, notify strategy and continue to next account
                 accountManager.notifyRateLimit(account, model);
@@ -548,12 +568,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
             }
             if (isAuthError(error)) {
                 if (pinned) {
-                    throw new PinnedAccountError(
-                        `Pinned account is invalid and requires re-authentication: ${account.email}`,
-                        401,
-                        'authentication_error',
-                        account.email
-                    );
+                    throw pinnedAuthError(account.email, account.invalidReason);
                 }
                 // Auth invalid - already marked, continue to next account
                 logger.warn(`[CloudCode] Account ${account.email} has invalid credentials, trying next...`);
@@ -565,7 +580,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                 accountManager.notifyFailure(account, model);
                 if (pinned) {
                     logger.warn(`[CloudCode] Pinned account ${account.email} forbidden (403 VALIDATION_REQUIRED)`);
-                    throw error;
+                    throw pinnedAuthError(account.email, account.invalidReason);
                 }
                 logger.warn(`[CloudCode] Account ${account.email} forbidden (403 VALIDATION_REQUIRED), trying next...`);
                 continue;
